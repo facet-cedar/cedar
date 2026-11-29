@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -986,6 +987,12 @@ impl IntoIterator for Entities {
 #[derive(Debug, Clone, RefCast)]
 pub struct Authorizer(authorizer::Authorizer);
 
+/// Prepared authorizer context for repeated authorization against a fixed
+/// [`PolicySet`] and [`Entities`] store.
+/// Building this once allows subsequent requests to reuse internal indexing structures.
+#[derive(Debug)]
+pub struct TreeAuthorizer<'a>(authorizer::TreeAuthorizer<'a>);
+
 #[doc(hidden)] // because this converts to a private/internal type
 impl AsRef<authorizer::Authorizer> for Authorizer {
     fn as_ref(&self) -> &authorizer::Authorizer {
@@ -1058,6 +1065,26 @@ impl Authorizer {
     /// ```
     pub fn new() -> Self {
         Self(authorizer::Authorizer::new())
+    }
+
+    /// Build reusable authorization context for a fixed [`PolicySet`] and
+    /// [`Entities`] store.
+    ///
+    /// Use the returned [`TreeAuthorizer`] to evaluate many requests while
+    /// reusing one prebuilt tree.
+    pub fn prepare<'a>(&'a self, p: &'a PolicySet, e: &Entities) -> TreeAuthorizer<'a> {
+        TreeAuthorizer(self.0.prepare(&p.ast, &e.0))
+    }
+
+    /// Restore reusable authorization context from a serialized PolTree.
+    pub fn prepare_from_serialized<'a>(
+        &'a self,
+        p: &'a PolicySet,
+        e: &Entities,
+        serialized_poltree: &[u8],
+    ) -> Result<TreeAuthorizer<'a>, postcard::Error> {
+        let poltree = postcard::from_bytes(serialized_poltree)?;
+        Ok(TreeAuthorizer(self.0.prepare_with_poltree(&p.ast, &e.0, poltree)))
     }
 
     /// Returns an authorization response for `r` with respect to the given
@@ -1133,6 +1160,307 @@ impl Authorizer {
             .0
             .is_authorized_core(query.0.clone(), &policy_set.ast, &entities.0);
         PartialResponse(response)
+    }
+}
+
+impl TreeAuthorizer<'_> {
+    /// Authorize a request using prepared authorization context.
+    pub fn is_authorized(&self, r: &Request) -> Response {
+        self.0.is_authorized(r.0.clone()).into()
+    }
+
+    /// Serialize the prepared PolTree for fast reloading in future runs.
+    pub fn serialize_poltree(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_stdvec(self.0.poltree())   
+    }
+
+    /// Partial-evaluation variant using prepared context.
+    #[doc = include_str!("../experimental_warning.md")]
+    #[cfg(feature = "partial-eval")]
+    pub fn is_authorized_partial(&self, query: &Request) -> PartialResponse {
+        PartialResponse(self.0.is_authorized_core(query.0.clone()))
+    }
+}
+
+const POLTREE_CACHE_VERSION: u32 = 1;
+const POLTREE_CACHE_POLICY_FORMAT: u8 = 1;
+
+fn hash_file(path: &Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.digest())
+}
+
+fn hash_file_if_exists(path: &Path) -> std::io::Result<u64> {
+    if path.exists() {
+        hash_file(path)
+    } else {
+        Ok(0)
+    }
+}
+
+fn hash_string(data: &str) -> u64 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(data.as_bytes());
+    hasher.digest()
+}
+
+fn hash_string_if_some(data: Option<&str>) -> u64 {
+    match data {
+        Some(s) => hash_string(s),
+        None => 0,
+    }
+}
+
+fn poltree_cache_path(
+    policy_file: &Path,
+    entities_file: &Path,
+    schema_file: Option<&Path>,
+    template_links_file: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let policy_hash = hash_file(policy_file)?;
+    let entities_hash = hash_file(entities_file)?;
+    let schema_hash = match schema_file {
+        Some(path) => hash_file(path)?,
+        None => 0,
+    };
+    let template_hash = match template_links_file {
+        Some(path) => hash_file_if_exists(path)?,
+        None => 0,
+    };
+
+    let cache_dir = std::env::current_dir()?
+        .join("target")
+        .join(".cedar")
+        .join("poltree-cache");
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let file_name = format!(
+        "v{POLTREE_CACHE_VERSION}_pf{POLTREE_CACHE_POLICY_FORMAT}_\
+{policy_hash:016x}_{entities_hash:016x}_{schema_hash:016x}_{template_hash:016x}.bin"
+    );
+    Ok(cache_dir.join(file_name))
+}
+
+fn poltree_cache_path_from_strings(
+    policy_str: &str,
+    entities_str: &str,
+    schema_str: Option<&str>,
+    template_links_str: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    let policy_hash = hash_string(policy_str);
+    let entities_hash = hash_string(entities_str);
+    let schema_hash = hash_string_if_some(schema_str);
+    let template_hash = hash_string_if_some(template_links_str);
+
+    let cache_dir = std::env::current_dir()?
+        .join("target")
+        .join(".cedar")
+        .join("poltree-cache");
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let file_name = format!(
+        "v{POLTREE_CACHE_VERSION}_pf{POLTREE_CACHE_POLICY_FORMAT}_\
+{policy_hash:016x}_{entities_hash:016x}_{schema_hash:016x}_{template_hash:016x}.bin"
+    );
+    Ok(cache_dir.join(file_name))
+}
+
+/// A packaged authorizer that takes ownership of a `PolicySet` and `Entities`
+/// and utilizes a lazily-initialized shared caching mechanism (`OnceLock`) 
+/// under the hood. The `PolTree` execution logic is compiled exactly once
+/// upon the first incoming request, allowing developers to reap the benefits 
+/// of zero-friction performance natively.
+#[derive(Debug)]
+pub struct CachedAuthorizer {
+    policies: PolicySet,
+    entities: std::sync::Arc<cedar_policy_core::entities::Entities>,
+    /// The tree, plus the policies it could not soundly represent (unindexable
+    /// conditions, `in`/slot scope constraints, or any `forbid`-effect policy)
+    /// and so must be evaluated for real on every request. See
+    /// `cedar_policy_core::poltree::PolTree::from_policy_set_and_entities`.
+    cached_tree: std::sync::OnceLock<(
+        cedar_policy_core::poltree::PolTree,
+        cedar_policy_core::ast::PolicySet,
+    )>,
+    cache_path: Option<PathBuf>,
+}
+
+impl CachedAuthorizer {
+    /// Create a new `CachedAuthorizer` for the given `PolicySet` and `Entities`.
+    /// This defers building the evaluation tree until the first authorization query.
+    pub fn new(policies: PolicySet, entities: Entities) -> Self {
+        Self {
+            policies,
+            entities: std::sync::Arc::new(entities.0),
+            cached_tree: std::sync::OnceLock::new(),
+            cache_path: None,
+        }
+    }
+
+    /// Create a new `CachedAuthorizer` that uses a hash-derived PolTree cache on disk.
+    ///
+    /// The cache key is derived from the contents of the policy, entities, and optional
+    /// schema/template-link files. If any of those inputs change, a new cache file is used.
+    pub fn new_with_cache_files<P, E, S, T>(
+        policies: PolicySet,
+        entities: Entities,
+        policy_file: P,
+        entities_file: E,
+        schema_file: Option<S>,
+        template_links_file: Option<T>,
+    ) -> std::io::Result<Self>
+    where
+        P: AsRef<Path>,
+        E: AsRef<Path>,
+        S: AsRef<Path>,
+        T: AsRef<Path>,
+    {
+        let cache_path = poltree_cache_path(
+            policy_file.as_ref(),
+            entities_file.as_ref(),
+            schema_file.as_ref().map(AsRef::as_ref),
+            template_links_file.as_ref().map(AsRef::as_ref),
+        )?;
+        Ok(Self {
+            policies,
+            entities: std::sync::Arc::new(entities.0),
+            cached_tree: std::sync::OnceLock::new(),
+            cache_path: Some(cache_path),
+        })
+    }
+
+    /// Create a new `CachedAuthorizer` that uses a hash-derived PolTree cache on disk,
+    /// hashing the raw string contents instead of requiring file paths.
+    ///
+    /// The cache key is derived from the string contents provided. If any of those inputs change,
+    /// a new cache file is used.
+    pub fn new_with_string_hash(
+        policies: PolicySet,
+        entities: Entities,
+        policy_str: &str,
+        entities_str: &str,
+        schema_str: Option<&str>,
+        template_links_str: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let cache_path = poltree_cache_path_from_strings(
+            policy_str,
+            entities_str,
+            schema_str,
+            template_links_str,
+        )?;
+        Ok(Self {
+            policies,
+            entities: std::sync::Arc::new(entities.0),
+            cached_tree: std::sync::OnceLock::new(),
+            cache_path: Some(cache_path),
+        })
+    }
+
+    /// Authorize a request. The first time this is invoked, it will compile and cache
+    /// the underlying `PolTree`. All subsequent calls will reuse the cached tree.
+    pub fn is_authorized(&self, request: &Request) -> Response {
+        let (tree, residual) = self.cached_tree.get_or_init(|| {
+            // Cache-hit path: the serialized `PolTree` doesn't persist which
+            // policies were excluded as residual, so recompute that split.
+            // This is a cheap, entities-classification-only pass -- see
+            // `residual_policy_ids` -- not a full tree rebuild.
+            if let Some(cache_path) = self.cache_path.as_ref() {
+                if cache_path.exists() {
+                    if let Ok(bytes) = std::fs::read(cache_path) {
+                        if let Ok(polt) = postcard::from_bytes(&bytes) {
+                            let residual = cedar_policy_core::poltree::build_residual_policy_set(
+                                &self.policies.ast,
+                                &self.entities,
+                            );
+                            return (polt, residual);
+                        }
+                    }
+                }
+
+                let (tree, residual_ids) =
+                    cedar_policy_core::poltree::PolTree::from_policy_set_and_entities(
+                        &self.policies.ast,
+                        std::sync::Arc::clone(&self.entities),
+                    );
+                let residual = cedar_policy_core::poltree::build_residual_policy_set_from_ids(
+                    &self.policies.ast,
+                    &residual_ids,
+                );
+                if let Ok(bytes) = postcard::to_stdvec(&tree) {
+                    let _ = std::fs::write(cache_path, bytes);
+                }
+                (tree, residual)
+            } else {
+                let (tree, residual_ids) =
+                    cedar_policy_core::poltree::PolTree::from_policy_set_and_entities(
+                        &self.policies.ast,
+                        std::sync::Arc::clone(&self.entities),
+                    );
+                let residual = cedar_policy_core::poltree::build_residual_policy_set_from_ids(
+                    &self.policies.ast,
+                    &residual_ids,
+                );
+                (tree, residual)
+            }
+        });
+
+        let (tree_decision, tree_diagnostics) = tree.evaluate_request(&request.0, &self.entities);
+
+        if residual.policies().next().is_none() {
+            // Fast path: nothing was excluded from the tree.
+            return Response::from(cedar_policy_core::authorizer::Response {
+                decision: tree_decision,
+                diagnostics: tree_diagnostics,
+            });
+        }
+
+        let real_authorizer = cedar_policy_core::authorizer::Authorizer::new();
+        let residual_partial = real_authorizer.is_authorized_core(
+            request.0.clone(),
+            residual,
+            &self.entities,
+        );
+
+        if !residual_partial.satisfied_forbids.is_empty() {
+            return Response::from(cedar_policy_core::authorizer::Response {
+                decision: cedar_policy_core::authorizer::Decision::Deny,
+                diagnostics: cedar_policy_core::authorizer::Diagnostics {
+                    reason: residual_partial.satisfied_forbids.keys().cloned().collect(),
+                    errors: residual_partial.errors,
+                },
+            });
+        }
+
+        let residual_allow = !residual_partial.satisfied_permits.is_empty();
+        if tree_decision == cedar_policy_core::authorizer::Decision::Allow || residual_allow {
+            let mut reason = tree_diagnostics.reason;
+            reason.extend(residual_partial.satisfied_permits.keys().cloned());
+            return Response::from(cedar_policy_core::authorizer::Response {
+                decision: cedar_policy_core::authorizer::Decision::Allow,
+                diagnostics: cedar_policy_core::authorizer::Diagnostics {
+                    reason,
+                    errors: residual_partial.errors,
+                },
+            });
+        }
+
+        Response::from(cedar_policy_core::authorizer::Response {
+            decision: cedar_policy_core::authorizer::Decision::Deny,
+            diagnostics: cedar_policy_core::authorizer::Diagnostics {
+                reason: std::collections::HashSet::new(),
+                errors: residual_partial.errors,
+            },
+        })
     }
 }
 
