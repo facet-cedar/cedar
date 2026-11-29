@@ -16,6 +16,8 @@ cedar-policy-formatter = { version = "=4.12.0", path = "../cedar-policy-formatte
 ref-cast = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+postcard = {version = "1.0", features = ["use-std"]}
+# rkyv = { version = "0.8", features = ["validation", "archive_le", "size_32"] }
 itertools = "0.15"
 miette = "7.6.0"
 thiserror = "2.0"
@@ -25,6 +27,7 @@ serde_with = "3.21.0"
 nonempty = { version = "0.12", optional = true }
 prost = { version = "0.14", optional = true }
 linked-hash-map = { version = "0.5.6", features = ["serde_impl"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 linked_hash_set = "0.1.6"
 
 # wasm dependencies
