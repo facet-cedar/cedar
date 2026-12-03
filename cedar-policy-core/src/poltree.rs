@@ -689,7 +689,14 @@ impl PolTree {
             if let Some(wildcard) = wildcard_child {
                 tracker.push(wildcard);
             }
-            if let Some(next) = exact_children.into_iter().next() {
+            // More than one child can match: a scope key carries both the
+            // request's exact UID (`principal == X`) and its type name
+            // (`principal is T`). Follow one and keep the others on the
+            // backtracking stack, as for the `*` child, so a branch is never
+            // skipped when the one followed first ends in a leaf that denies.
+            let mut matching = exact_children.into_iter();
+            if let Some(next) = matching.next() {
+                tracker.extend(matching);
                 current = next;
                 continue;
             }
