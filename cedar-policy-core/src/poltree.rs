@@ -96,6 +96,52 @@ struct Constraint {
     candidates: HashSet<EntityUID>,
 }
 
+/// Which entity of a request an index key describes: `Some(true)` for the
+/// principal, `Some(false)` for the resource, `None` for keys that describe
+/// neither (the action scope and context attributes).
+fn key_side(attr: &str) -> Option<bool> {
+    if attr == SCOPE_PRINCIPAL_ATTR || attr.starts_with(PRINCIPAL_ATTR_PREFIX) {
+        Some(true)
+    } else if attr == SCOPE_RESOURCE_ATTR || attr.starts_with(RESOURCE_ATTR_PREFIX) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The entities a policy covers, kept separately for each side of the
+/// request. A principal constraint and a resource constraint describe two
+/// different entities, so their candidate sets are never intersected with
+/// each other. `None` means the policy does not constrain that side, so it
+/// covers every entity on it.
+#[derive(Debug, Clone, Default)]
+pub struct Coverage {
+    /// Entities that satisfy every principal-side constraint of the policy
+    pub principals: Option<Vec<EntityUID>>,
+    /// Entities that satisfy every resource-side constraint of the policy
+    pub resources: Option<Vec<EntityUID>>,
+}
+
+/// The entities of a tree node's partition, for each side of the request.
+/// The split attribute of the node is chosen by the entropy of its values
+/// over the entities of the side it describes.
+#[derive(Debug, Clone, Default)]
+struct Partition {
+    principals: Vec<EntityUID>,
+    resources: Vec<EntityUID>,
+}
+
+/// True if the conditions of a policy require one key to equal two different
+/// values. Such a policy can never be satisfied, but the tree would register
+/// it under both values and reach an allowing leaf through either, so it is
+/// not indexed and goes to the residual set.
+fn has_conflicting_values(constraints: &[(SmolStr, Literal)]) -> bool {
+    let mut seen: HashMap<&SmolStr, &Literal> = HashMap::new();
+    constraints
+        .iter()
+        .any(|(attr, lit)| matches!(seen.insert(attr, lit), Some(prev) if prev != lit))
+}
+
 /// O(1) direct lookup for whether a specific entity UID exists in the store,
 /// used for `principal == X` / `resource == X` / `action == Y` scope
 /// constraints. `Entities::entity` is backed by a hash map keyed on
@@ -414,7 +460,11 @@ pub fn policy_is_fully_indexed(policy: &Policy, entities: &Entities) -> bool {
     );
     let (_, ok3) = action_scope_constraints(entities, policy.template().action_constraint());
     let ok4 = match policy.template().non_scope_constraints() {
-        Some(expr) => collect_attr_constraints(expr, &mut Vec::new()),
+        Some(expr) => {
+            let mut constraints = Vec::new();
+            collect_attr_constraints(expr, &mut constraints)
+                && !has_conflicting_values(&constraints)
+        }
         None => true,
     };
     ok1 && ok2 && ok3 && ok4
@@ -465,14 +515,19 @@ pub struct PolTree {
 }
 
 impl PolTree {
-    /// Build an N-PolTree from an initial policy set, attribute list, and entity set
+    /// Build an N-PolTree from an initial policy set, attribute list, and entity set.
+    ///
+    /// `entities` bounds the root partition on both sides: the root partition
+    /// holds the entities of `entities` that the policies cover (see
+    /// [`Coverage`]). Each node splits on the attribute of highest entropy over
+    /// the entities of its partition (see `attr_entropy`).
     pub fn build_n_poltree(
         policy_ids: Vec<PolicyID>,
         attrs: Vec<SmolStr>,
         entities: Vec<EntityUID>,
         index: &PolTreeIndex,
     ) -> Self {
-        fn make_leaf(policy_ids: Vec<PolicyID>, entities: Vec<EntityUID>) -> PolTreeNode {
+        fn make_leaf(policy_ids: Vec<PolicyID>) -> PolTreeNode {
             let decision = if policy_ids.is_empty() {
                 Decision::Deny
             } else {
@@ -480,48 +535,49 @@ impl PolTree {
             };
             PolTreeNode {
                 attr_val: None,
+                wildcard: false,
                 split_attr: None,
                 children: vec![],
-                sv: entities,
                 pv: policy_ids,
                 eval: Some(decision),
             }
         }
 
+        // The partition is used only to choose split attributes while the
+        // tree is built. It is not kept in the nodes: the walk never reads it.
         fn build_node(
             policy_ids: Vec<PolicyID>,
             attrs: Vec<SmolStr>,
-            entities: Vec<EntityUID>,
+            partition: Partition,
             index: &PolTreeIndex,
         ) -> PolTreeNode {
             if attrs.is_empty() {
-                return make_leaf(policy_ids, entities);
+                return make_leaf(policy_ids);
             }
 
-            // Find best attr; if entropy=0 for all, still pick one that has pv_map entries
-            let best_attr = best_attribute(&policy_ids, &entities, index, &attrs).or_else(|| {
-                // fallback: pick any attr that still has policy constraints
+            // Highest entropy first. Keys with no entropy over the partition
+            // (context and action keys, or attributes with one value left)
+            // are taken in sorted order once no other key remains.
+            let best_attr = best_attribute(&policy_ids, &partition, index, &attrs).or_else(|| {
+                let ps: HashSet<&PolicyID> = policy_ids.iter().collect();
                 attrs
                     .iter()
-                    .find(|attr| {
-                        let ps: HashSet<&PolicyID> = policy_ids.iter().collect();
-                        !index.values_for_attr_in_policies(attr, &ps).is_empty()
-                    })
+                    .find(|attr| !index.values_for_attr_in_policies(attr, &ps).is_empty())
                     .cloned()
             });
 
             let best_attr = match best_attr {
                 Some(a) => a,
-                None => return make_leaf(policy_ids, entities), // truly no constraints left
+                None => return make_leaf(policy_ids), // truly no constraints left
             };
 
             // Build HashSets once before the loop so every membership test is O(1) instead of O(n)
             let policy_set: HashSet<&PolicyID> = policy_ids.iter().collect();
-            let entity_set: HashSet<&EntityUID> = entities.iter().collect();
+            let parent = PartitionSets::new(&partition);
 
             let values = index.values_for_attr_in_policies(&best_attr, &policy_set);
             if values.is_empty() {
-                return make_leaf(policy_ids, entities);
+                return make_leaf(policy_ids);
             }
 
             // A − {a}: consume `attrs` in-place instead of iter + clone
@@ -540,12 +596,8 @@ impl PolTree {
                             .cloned()
                             .collect();
 
-                        // Sv: entities covered by Pv, intersected with current partition
-                        let sv: Vec<EntityUID> = index
-                            .get_sv_for_policies(&pv)
-                            .into_iter()
-                            .filter(|e| entity_set.contains(e))
-                            .collect();
+                        // Sv: entities covered by Pv, within the current partition
+                        let sv = index.partition_for_policies(&pv, &partition, &parent);
 
                         let mut child = build_node(pv, remaining_attrs.clone(), sv, index);
                         child.attr_val = Some((best_attr.clone(), val.clone()));
@@ -567,15 +619,16 @@ impl PolTree {
                     .collect();
 
                 if !wildcard_pv.is_empty() {
-                    let wildcard_sv: Vec<EntityUID> = index
-                        .get_sv_for_policies(&wildcard_pv)
-                        .into_iter()
-                        .filter(|e| entity_set.contains(e))
-                        .collect();
+                    let wildcard_sv =
+                        index.partition_for_policies(&wildcard_pv, &partition, &parent);
                     let mut wildcard_child =
                         build_node(wildcard_pv, remaining_attrs.clone(), wildcard_sv, index);
+                    // The label is for display only. The walk identifies this
+                    // child by `wildcard`, so a policy that compares an
+                    // attribute with the string "*" is not mistaken for it.
                     wildcard_child.attr_val =
                         Some((best_attr.clone(), Literal::String("*".into())));
+                    wildcard_child.wildcard = true;
                     ch.push(Box::new(wildcard_child));
                 }
                 ch
@@ -583,16 +636,22 @@ impl PolTree {
 
             PolTreeNode {
                 attr_val: None,
+                wildcard: false,
                 split_attr: Some(best_attr.clone()),
                 children,
-                sv: entities,
                 pv: policy_ids,
                 eval: None,
             }
         }
 
+        let all = Partition {
+            principals: entities.clone(),
+            resources: entities,
+        };
+        let root_partition =
+            index.partition_for_policies(&policy_ids, &all, &PartitionSets::new(&all));
         PolTree {
-            root: build_node(policy_ids, attrs, entities, index),
+            root: build_node(policy_ids, attrs, root_partition, index),
         }
     }
 
@@ -614,7 +673,8 @@ impl PolTree {
             .map(|p| p.id().clone())
             .filter(|id| !residual_set.contains(id))
             .collect();
-        let mut attrs: Vec<SmolStr> = index.attr_values.keys().cloned().collect();
+        // Only keys that some policy constrains can be split on.
+        let mut attrs: Vec<SmolStr> = index.pv_map.keys().map(|(attr, _)| attr.clone()).collect();
         attrs.sort();
         attrs.dedup();
         let entities: Vec<EntityUID> = index.entities.iter().map(|e| e.uid().clone()).collect();
@@ -677,10 +737,11 @@ impl PolTree {
             let mut exact_children: Vec<&PolTreeNode> = Vec::new();
 
             for child in &current.children {
+                if child.wildcard {
+                    wildcard_child = Some(child.as_ref());
+                    continue;
+                }
                 if let Some((_, edge_val)) = &child.attr_val {
-                    if matches!(edge_val, Literal::String(s) if s == "*") {
-                        wildcard_child = Some(child.as_ref());
-                    }
                     if request_val.contains(edge_val) {
                         exact_children.push(child.as_ref());
                     }
@@ -726,8 +787,10 @@ pub struct PolTreeIndex {
     pub pv_map: HashMap<(SmolStr, Literal), Vec<PolicyID>>,
     /// Given (attr, val), which entity UIDs have that attribute value (used for entropy)
     pub sv_map: HashMap<(SmolStr, Literal), Vec<EntityUID>>,
-    /// Given a policy ID, the entity UIDs that policy covers
-    pub policy_entities_map: HashMap<PolicyID, Vec<EntityUID>>,
+    /// Given a policy ID, the entities that policy covers on each side of
+    /// the request (see [`Coverage`]). A policy with no constraint has no
+    /// entry and covers every entity on both sides.
+    pub policy_entities_map: HashMap<PolicyID, Coverage>,
 }
 impl PolTreeIndex {
     /// Build a `PolTreeIndex` directly from a [`PolicySet`] and an [`Entities`] store.
@@ -764,7 +827,7 @@ impl PolTreeIndex {
         } = scan_entities(entities.as_ref());
 
         let mut pv_map: HashMap<(SmolStr, Literal), Vec<PolicyID>> = HashMap::new();
-        let mut policy_entities_map: HashMap<PolicyID, Vec<EntityUID>> = HashMap::new();
+        let mut policy_entities_map: HashMap<PolicyID, Coverage> = HashMap::new();
         let mut residual: Vec<PolicyID> = Vec::new();
 
         for policy in policy_set.policies() {
@@ -809,6 +872,11 @@ impl PolTreeIndex {
             if let Some(expr) = policy.template().non_scope_constraints() {
                 fully_indexed &= collect_attr_constraints(expr, &mut non_scope_constraints);
             }
+            // Two different values for one key: see `has_conflicting_values`.
+            fully_indexed &= !has_conflicting_values(&non_scope_constraints);
+            // The same equality written twice registers the policy once.
+            let mut seen_constraints = HashSet::new();
+            non_scope_constraints.retain(|c| seen_constraints.insert(c.clone()));
 
             if !fully_indexed {
                 residual.push(pid);
@@ -860,28 +928,35 @@ impl PolTreeIndex {
                 }
             }
 
-            // Compute policy_entities_map: entities that satisfy ALL extracted
-            // constraints for this policy (intersection across constraints)
-            // Start with the candidates for the first constraint, then intersect with candidates for each subsequent constraint.
-            let mut covered: Option<HashSet<EntityUID>> = None;
-            for constraint in &constraints {
-                // Context conditions don't narrow which entities a policy
-                // covers, so they're excluded from the intersection: only
-                // principal/resource (and scope) constraints affect Sv.
-                if is_context_attr(&constraint.attr) {
-                    continue;
-                }
-                covered = Some(match covered.take() {
-                    None => constraint.candidates.clone(),
+            // Compute policy_entities_map: for each side of the request, the
+            // entities that satisfy every constraint of the policy on that
+            // side. The two sides describe different entities, so their
+            // candidate sets are never intersected with each other. Action and
+            // context constraints do not describe the principal or the
+            // resource, so they do not narrow either side.
+            let mut principals: Option<HashSet<EntityUID>> = None;
+            let mut resources: Option<HashSet<EntityUID>> = None;
+            for constraint in constraints {
+                let side = match key_side(&constraint.attr) {
+                    Some(true) => &mut principals,
+                    Some(false) => &mut resources,
+                    None => continue,
+                };
+                *side = Some(match side.take() {
+                    None => constraint.candidates,
                     Some(existing) => existing
                         .intersection(&constraint.candidates)
                         .cloned()
                         .collect(),
                 });
             }
-            if let Some(set) = covered {
-                policy_entities_map.insert(pid, set.into_iter().collect());
-            }
+            policy_entities_map.insert(
+                pid,
+                Coverage {
+                    principals: principals.map(|set| set.into_iter().collect()),
+                    resources: resources.map(|set| set.into_iter().collect()),
+                },
+            );
         }
 
         // `attr_values` from `scan_entities` already covers every value that
@@ -913,7 +988,7 @@ impl PolTreeIndex {
     pub fn build_from_entities(
         entities: Arc<Entities>,
         pv_map: HashMap<(SmolStr, Literal), Vec<PolicyID>>,
-        policy_entities_map: HashMap<PolicyID, Vec<EntityUID>>,
+        policy_entities_map: HashMap<PolicyID, Coverage>,
     ) -> Self {
         let mut attr_values: HashMap<SmolStr, HashSet<Literal>> = HashMap::new();
         let mut sv_map: HashMap<(SmolStr, Literal), Vec<EntityUID>> = HashMap::new();
@@ -969,20 +1044,46 @@ impl PolTreeIndex {
             .get(&(attr.clone(), val.clone()))
             .map_or(&[], Vec::as_slice)
     }
-    /// Get all entity UIDs covered by the given set of policies
-    pub fn get_sv_for_policies(&self, policy_ids: &[PolicyID]) -> Vec<EntityUID> {
-        let mut seen: HashSet<&EntityUID> = HashSet::new();
-        let mut result = Vec::new();
-        for pid in policy_ids {
-            if let Some(entities) = self.policy_entities_map.get(pid) {
-                for e in entities {
-                    if seen.insert(e) {
-                        result.push(e.clone());
+    /// The partition of a child node: for each side, the entities of the
+    /// parent partition that some policy of `policy_ids` covers. A policy
+    /// that does not constrain a side covers the whole parent side.
+    fn partition_for_policies(
+        &self,
+        policy_ids: &[PolicyID],
+        parent: &Partition,
+        parent_sets: &PartitionSets<'_>,
+    ) -> Partition {
+        let side = |is_principal: bool| -> Vec<EntityUID> {
+            let (parent_side, parent_set) = if is_principal {
+                (&parent.principals, &parent_sets.principals)
+            } else {
+                (&parent.resources, &parent_sets.resources)
+            };
+            let mut seen: HashSet<&EntityUID> = HashSet::new();
+            let mut out = Vec::new();
+            for pid in policy_ids {
+                let covered = self.policy_entities_map.get(pid).and_then(|c| {
+                    if is_principal {
+                        c.principals.as_ref()
+                    } else {
+                        c.resources.as_ref()
+                    }
+                });
+                let Some(covered) = covered else {
+                    return parent_side.clone();
+                };
+                for e in covered {
+                    if parent_set.contains(e) && seen.insert(e) {
+                        out.push(e.clone());
                     }
                 }
             }
+            out
+        };
+        Partition {
+            principals: side(true),
+            resources: side(false),
         }
-        result
     }
 
     fn values_for_attr_in_policies(
@@ -1002,37 +1103,74 @@ impl PolTreeIndex {
     }
 }
 
-fn attr_entropy(sv: &[EntityUID], index: &PolTreeIndex, attr: &SmolStr) -> f64 {
-    let values = match index.attr_values.get(attr) {
-        Some(v) => v,
-        None => return 0.0,
+/// Membership sets for the two sides of a [`Partition`], built once per node.
+struct PartitionSets<'a> {
+    principals: HashSet<&'a EntityUID>,
+    resources: HashSet<&'a EntityUID>,
+}
+
+impl<'a> PartitionSets<'a> {
+    fn new(partition: &'a Partition) -> Self {
+        Self {
+            principals: partition.principals.iter().collect(),
+            resources: partition.resources.iter().collect(),
+        }
+    }
+}
+
+/// Shannon entropy of a split key's values over the entities of a partition.
+///
+/// `__principal_attr_X` and `__resource_attr_X` take the value of entity
+/// attribute `X` over the principal or resource side of the partition. An
+/// entity without `X` (or with a value that is not a literal) counts as one
+/// further value. `__scope_principal` and `__scope_resource` take the entity
+/// type over their side. Action and context keys are not properties of the
+/// principal or resource entities, so their entropy is 0.
+fn attr_entropy(attr: &SmolStr, partition: &Partition, index: &PolTreeIndex) -> f64 {
+    let (entities, raw_attr): (&[EntityUID], Option<&str>) = if attr == SCOPE_PRINCIPAL_ATTR {
+        (&partition.principals, None)
+    } else if attr == SCOPE_RESOURCE_ATTR {
+        (&partition.resources, None)
+    } else if let Some((is_principal, raw)) = split_side_scoped_attr(attr.as_str()) {
+        let side = if is_principal {
+            &partition.principals
+        } else {
+            &partition.resources
+        };
+        (side, Some(raw))
+    } else {
+        return 0.0;
     };
-    let total = sv.len() as f64;
-    if total == 0.0 {
+    if entities.is_empty() {
         return 0.0;
     }
-    let sv_set: HashSet<&EntityUID> = sv.iter().collect();
-    values
-        .iter()
-        .map(|val| {
-            let count = index
-                .get_sv(attr, val)
-                .iter()
-                .filter(|e| sv_set.contains(e))
-                .count();
-            if count == 0 {
-                0.0
-            } else {
-                let p = count as f64 / total;
-                -p * p.log2()
-            }
+    let mut counts: HashMap<Option<Literal>, usize> = HashMap::new();
+    for uid in entities {
+        let value = match raw_attr {
+            None => Some(Literal::String(uid.entity_type().to_smolstr())),
+            Some(raw) => match index.entities.entity(uid) {
+                Dereference::Data(entity) => match entity.get(raw) {
+                    Some(PartialValue::Value(v)) => v.try_as_lit().cloned(),
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        *counts.entry(value).or_default() += 1;
+    }
+    let total = entities.len() as f64;
+    counts
+        .values()
+        .map(|&count| {
+            let p = count as f64 / total;
+            -p * p.log2()
         })
         .sum()
 }
 
 fn best_attribute(
     policy_ids: &[PolicyID],
-    sv: &[EntityUID],
+    partition: &Partition,
     index: &PolTreeIndex,
     attrs: &[SmolStr],
 ) -> Option<SmolStr> {
@@ -1045,7 +1183,7 @@ fn best_attribute(
                 .values_for_attr_in_policies(attr, &policy_set)
                 .is_empty()
         })
-        .map(|attr| (attr, attr_entropy(sv, index, attr)))
+        .map(|attr| (attr, attr_entropy(attr, partition, index)))
         .filter(|(_, h)| h.is_finite() && *h > 0.0)
         .max_by(|(_, h1), (_, h2)| h1.partial_cmp(h2).unwrap())
         .map(|(attr, _)| attr.clone())
@@ -1056,14 +1194,159 @@ fn best_attribute(
 pub struct PolTreeNode {
     /// The attribute value pair this node got split on from its parent (Label on the incoming edge, None for root)
     pub attr_val: Option<(SmolStr, Literal)>,
+    /// True for the `*` child, which holds the policies that do not constrain
+    /// the parent's split attribute
+    pub wildcard: bool,
     /// The attribute this node splits on
     pub split_attr: Option<SmolStr>,
     /// Child nodes
     pub children: Vec<Box<PolTreeNode>>,
-    /// Sv: entity UIDs covered by the policies in this partition
-    pub sv: Vec<EntityUID>,
     /// Pv: policy IDs that constrain given attribute value pair
     pub pv: Vec<PolicyID>,
     /// Final access decision for leaf nodes
     pub eval: Option<Decision>,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::authorizer::Authorizer;
+    use crate::entities::{EntityJsonParser, NoEntitiesSchema, TCComputation};
+    use crate::extensions::Extensions;
+    use crate::parser::parse_policyset;
+    use std::str::FromStr;
+
+    fn entities(json: &str) -> Arc<Entities> {
+        let parser = EntityJsonParser::new(
+            None::<&NoEntitiesSchema>,
+            Extensions::all_available(),
+            TCComputation::ComputeNow,
+        );
+        Arc::new(parser.from_json_str(json).unwrap())
+    }
+
+    fn request(principal: &str, resource: &str) -> Request {
+        Request::new(
+            (EntityUID::from_str(principal).unwrap(), None),
+            (EntityUID::from_str(r#"Action::"read""#).unwrap(), None),
+            (EntityUID::from_str(resource).unwrap(), None),
+            Context::empty(),
+            None::<&RequestSchemaAllPass>,
+            Extensions::none(),
+        )
+        .unwrap()
+    }
+
+    /// FACET's decision (tree, then residual policies) and Cedar's decision.
+    fn decisions(src: &str, ents: &Arc<Entities>, req: &Request) -> (Decision, Decision) {
+        let pset = parse_policyset(src).unwrap();
+        let cedar = Authorizer::new().is_authorized(req.clone(), &pset, ents).decision;
+        let (tree, residual) = PolTree::from_policy_set_and_entities(&pset, Arc::clone(ents));
+        let residual_set = build_residual_policy_set_from_ids(&pset, &residual);
+        let (tree_decision, _) = tree.evaluate_request(req, ents);
+        let residual_decision = Authorizer::new()
+            .is_authorized(req.clone(), &residual_set, ents)
+            .decision;
+        let has_forbid = residual_set.policies().any(|p| {
+            p.effect() == Effect::Forbid
+                && Authorizer::new()
+                    .is_authorized(req.clone(), &residual_set, ents)
+                    .diagnostics
+                    .reason
+                    .contains(p.id())
+        });
+        let facet = if has_forbid {
+            Decision::Deny
+        } else if tree_decision == Decision::Allow || residual_decision == Decision::Allow {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        };
+        (facet, cedar)
+    }
+
+    /// Ten users: `aaa` is the same on all of them (entropy 0), `zzz` differs
+    /// on each (entropy log2 10). The root must split on `zzz`, although
+    /// `aaa` comes first in sorted order.
+    #[test]
+    fn root_splits_on_highest_entropy_attribute() {
+        let users: Vec<String> = (0..10)
+            .map(|i| format!(r#"{{"uid":{{"type":"User","id":"u{i}"}},"attrs":{{"aaa":"x","zzz":"v{i}"}},"parents":[]}}"#))
+            .collect();
+        let ents = entities(&format!("[{}]", users.join(",")));
+        let src: String = (0..10)
+            .map(|i| format!("permit(principal, action, resource) when {{ principal.aaa == \"x\" && principal.zzz == \"v{i}\" }};\n"))
+            .collect();
+        let pset = parse_policyset(&src).unwrap();
+        let (tree, residual) = PolTree::from_policy_set_and_entities(&pset, ents);
+        assert!(residual.is_empty());
+        assert_eq!(tree.root.split_attr.as_deref(), Some("__principal_attr_zzz"));
+    }
+
+    /// A policy that constrains both the principal and the resource covers
+    /// entities on both sides. Before coverage was kept per side, the
+    /// principal and resource candidate sets were intersected, which is
+    /// always empty.
+    #[test]
+    fn coverage_is_kept_per_side() {
+        let ents = entities(
+            r#"[
+            {"uid":{"type":"User","id":"u0"},"attrs":{"dept":"d0"},"parents":[]},
+            {"uid":{"type":"User","id":"u1"},"attrs":{"dept":"d1"},"parents":[]},
+            {"uid":{"type":"Doc","id":"x0"},"attrs":{"level":"l0"},"parents":[]},
+            {"uid":{"type":"Doc","id":"x1"},"attrs":{"level":"l1"},"parents":[]}]"#,
+        );
+        let pset = parse_policyset(
+            r#"permit(principal is User, action, resource is Doc) when { principal.dept == "d0" && resource.level == "l1" };"#,
+        )
+        .unwrap();
+        let (index, residual) = PolTreeIndex::build_from_policy_set(&pset, ents);
+        assert!(residual.is_empty());
+        let coverage = index.policy_entities_map.values().next().unwrap();
+        assert_eq!(
+            coverage.principals,
+            Some(vec![EntityUID::from_str(r#"User::"u0""#).unwrap()])
+        );
+        assert_eq!(
+            coverage.resources,
+            Some(vec![EntityUID::from_str(r#"Doc::"x1""#).unwrap()])
+        );
+    }
+
+    /// `principal.a == "x" && principal.a == "y"` can never hold. It must go
+    /// to the residual set, so that FACET denies as Cedar does.
+    #[test]
+    fn conflicting_values_go_to_residual_set() {
+        let ents = entities(
+            r#"[{"uid":{"type":"User","id":"u0"},"attrs":{"a":"x"},"parents":[]},
+                {"uid":{"type":"Doc","id":"x0"},"attrs":{},"parents":[]}]"#,
+        );
+        let src = r#"permit(principal, action, resource) when { principal.a == "x" && principal.a == "y" };"#;
+        let pset = parse_policyset(src).unwrap();
+        assert_eq!(residual_policy_ids(&pset, &ents).len(), 1);
+        let (_, residual) = PolTree::from_policy_set_and_entities(&pset, Arc::clone(&ents));
+        assert_eq!(residual.len(), 1);
+        let (facet, cedar) = decisions(src, &ents, &request(r#"User::"u0""#, r#"Doc::"x0""#));
+        assert_eq!((facet, cedar), (Decision::Deny, Decision::Deny));
+    }
+
+    /// A policy that compares an attribute with the string "*" must not be
+    /// taken for the wildcard branch.
+    #[test]
+    fn star_value_is_not_the_wildcard_branch() {
+        let ents = entities(
+            r#"[{"uid":{"type":"User","id":"u0"},"attrs":{"a":"*"},"parents":[]},
+                {"uid":{"type":"User","id":"u1"},"attrs":{"a":"b"},"parents":[]},
+                {"uid":{"type":"Doc","id":"x0"},"attrs":{},"parents":[]}]"#,
+        );
+        let src = r#"permit(principal, action, resource) when { principal.a == "*" };"#;
+        for (principal, expected) in [
+            (r#"User::"u0""#, Decision::Allow),
+            (r#"User::"u1""#, Decision::Deny),
+        ] {
+            let (facet, cedar) = decisions(src, &ents, &request(principal, r#"Doc::"x0""#));
+            assert_eq!(cedar, expected);
+            assert_eq!(facet, cedar, "principal {principal}");
+        }
+    }
 }
