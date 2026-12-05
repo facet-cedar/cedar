@@ -1182,7 +1182,7 @@ impl TreeAuthorizer<'_> {
     }
 }
 
-const POLTREE_CACHE_VERSION: u32 = 1;
+const POLTREE_CACHE_VERSION: u32 = 2;
 const POLTREE_CACHE_POLICY_FORMAT: u8 = 1;
 
 fn hash_file(path: &Path) -> std::io::Result<u64> {
